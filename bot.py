@@ -1,7 +1,7 @@
 """
 بوت شحن: موبيليس / جيزي / أوريدو أوتوماتيك (OneClickDz API)، واتصالات الجزائر يدوي.
 pip install "python-telegram-bot>=21,<23" httpx python-dotenv
-متغيرات البيئة: BOT_TOKEN  ADMIN_ID  ALLOWED_IDS  API_KEY (ابدأ بمفتاح sandbox)
+متغيرات البيئة: BOT_TOKEN  ADMIN_IDS (أو ADMIN_ID / ADMIN_ID_2...)  ALLOWED_IDS  API_KEY (ابدأ بمفتاح sandbox)
 """
 import asyncio
 import logging
@@ -22,10 +22,28 @@ from telegram.ext import (
 
 load_dotenv()
 TOKEN = os.environ["BOT_TOKEN"]
-ADMIN_ID = int(os.environ["ADMIN_ID"])
-ALLOWED = {ADMIN_ID} | {
-    int(x) for x in os.getenv("ALLOWED_IDS", "").split(",") if x.strip()
-}
+
+
+def parse_ids(env_names):
+    """يقرأ آيديات مفصولة بفاصلة أو فاصلة منقوطة أو فراغ."""
+    ids = set()
+    for name in env_names:
+        raw = os.getenv(name, "")
+        for x in re.split(r"[\s,;]+", raw.strip()):
+            if x:
+                ids.add(int(x))
+    return ids
+
+
+admin_vars = [
+    k for k in os.environ
+    if k in ("ADMIN_ID", "ADMIN_IDS") or re.fullmatch(r"ADMIN_ID_\d+", k)
+]
+ADMIN_IDS = parse_ids(admin_vars)
+if not ADMIN_IDS:
+    raise RuntimeError("لازم تحط على الأقل آيدي واحد في ADMIN_IDS أو ADMIN_ID")
+ALLOWED = ADMIN_IDS | parse_ids(["ALLOWED_IDS"])
+
 API_KEY = os.environ["API_KEY"]
 BASE = "https://api.oneclickdz.com/v3/mobile"
 
@@ -54,9 +72,20 @@ db.execute("""CREATE TABLE IF NOT EXISTS orders(
     status TEXT DEFAULT 'pending')""")
 db.commit()
 
+
 def db_lock_placeholder():
     # SQLite connection is shared by the bot handlers.
     return None
+
+
+async def notify_admins(bot, text, reply_markup=None):
+    """يبعث إشعار لكل الأدمن (يتجاهل إذا واحد منهم ما دارش /start أو دار بلوك)."""
+    for aid in ADMIN_IDS:
+        try:
+            await bot.send_message(aid, text, reply_markup=reply_markup)
+        except Exception as e:
+            logging.warning("ما قدرش نبعث للأدمن %s: %s", aid, e)
+
 
 async def api(method, path, **kw):
     """يرجع (كود HTTP, JSON) أو (None, {}) إذا ما كانش رد مفهوم."""
@@ -70,6 +99,7 @@ async def api(method, path, **kw):
     except (httpx.HTTPError, ValueError):
         return None, {}
 
+
 def move(oid, new, *old):
     """تغيير الحالة مرة وحدة برك (يمنع الضغط المزدوج)."""
     marks = ",".join("?" * len(old))
@@ -78,6 +108,7 @@ def move(oid, new, *old):
             f"UPDATE orders SET status=? WHERE id=? AND status IN ({marks})",
             (new, oid, *old)
         ).rowcount == 1
+
 
 def buttons(oid, status):
     if status == "pending":
@@ -88,6 +119,7 @@ def buttons(oid, status):
     if status == "manual":
         return Kb([[Btn("📲 تم الشحن", callback_data=f"a:done:{oid}")]])
     return None
+
 
 db.execute("""CREATE TABLE IF NOT EXISTS users(
     id INTEGER PRIMARY KEY, balance INTEGER DEFAULT 0,
@@ -104,12 +136,14 @@ GUIDE = (
     "تابع طلبك من: 🔎 حالة طلبي\n/cancel للإلغاء"
 )
 
+
 def wallet(uid):
     with db:
         db.execute("INSERT OR IGNORE INTO users(id) VALUES(?)", (uid,))
     return db.execute(
         "SELECT balance,debt,profit FROM users WHERE id=?", (uid,)
     ).fetchone()
+
 
 def menu(uid):
     bal, debt, profit = wallet(uid)
@@ -120,14 +154,16 @@ def menu(uid):
         ["🧑 حسابك"],
         ["📗 دليل الاستخدام"]
     ]
-    if uid == ADMIN_ID:
+    if uid in ADMIN_IDS:
         rows.append(["➕ إضافة شخص", "👥 الأشخاص"])
         rows.append(["💰 رصيد المزود"])
     return ReplyKeyboardMarkup(rows, resize_keyboard=True)
 
+
 async def home(update, ctx):
     uid = update.effective_user.id
     await update.message.reply_text("القائمة الرئيسية", reply_markup=menu(uid))
+
 
 async def on_menu(update, ctx):
     uid, t = update.effective_user.id, update.message.text
@@ -164,6 +200,7 @@ async def on_menu(update, ctx):
         reply = GUIDE
     await update.message.reply_text(reply, reply_markup=menu(uid))
 
+
 async def add(update, ctx):
     """الأدمن: /add آيدي balance|debt مبلغ."""
     try:
@@ -180,6 +217,7 @@ async def add(update, ctx):
             f"UPDATE users SET {field}={field}+? WHERE id=?", (value, uid)
         )
     await update.message.reply_text(f"تم ✅ (رصيد، ديون): {wallet(uid)[:2]}")
+
 
 async def get_number(update, ctx):
     number = update.message.text.replace(" ", "")
@@ -212,6 +250,7 @@ async def get_number(update, ctx):
         f"{OPERATORS[op][0]} ✅\nالمبلغ؟ ({low} - {high} دج)"
     )
     return AMOUNT
+
 
 async def quick(update, ctx):
     """رقم*مبلغ = فليكسي عادي، رقم**مبلغ = فاتورة."""
@@ -248,6 +287,7 @@ async def quick(update, ctx):
     )
     return await ask_payment(update, ctx)
 
+
 async def ask_payment(update, ctx):
     """يطلب تأكيد قبل ما ينقص من رصيدك."""
     d, uid = ctx.user_data, update.effective_user.id
@@ -281,6 +321,7 @@ async def ask_payment(update, ctx):
     )
     return ConversationHandler.END
 
+
 async def confirm(update, ctx):
     q = update.callback_query
     await q.answer()
@@ -307,15 +348,15 @@ async def confirm(update, ctx):
         f"طلب #{oid}\n{op} {number}\n{amount} دج\n"
         f"من: {q.from_user.full_name} ({uid})"
     )
-    await ctx.bot.send_message(
-        ADMIN_ID, info, reply_markup=buttons(oid, new)
-    )
+    await notify_admins(ctx.bot, info, reply_markup=buttons(oid, new))
     if new == "sending":
         ctx.application.create_task(send(ctx.bot, oid))
+
 
 db.execute("""CREATE TABLE IF NOT EXISTS clients(
     code INTEGER PRIMARY KEY AUTOINCREMENT, id INTEGER UNIQUE, name TEXT)""")
 db.commit()
+
 
 async def members(update, ctx):
     """للأدمن: Add ID#الاسم | Del كود | .."""
@@ -351,9 +392,11 @@ async def members(update, ctx):
         reply = "تحذف ✅" if done else "الكود ما كانش."
     await update.message.reply_text(reply)
 
+
 async def ask_person(update, ctx):
     await update.message.reply_text("اكتب ID ومن بعد الاسم:\n3738383838 lex")
     return WAIT_PERSON
+
 
 async def save_person(update, ctx):
     try:
@@ -374,9 +417,10 @@ async def save_person(update, ctx):
     ).fetchone()[0]
     await update.message.reply_text(
         f"تمت الإضافة ✅ {name}\nالكود: {code}",
-        reply_markup=menu(ADMIN_ID)
+        reply_markup=menu(update.effective_user.id)
     )
     return ConversationHandler.END
+
 
 def people_keys():
     rows = db.execute(
@@ -387,14 +431,16 @@ def people_keys():
         for c, n in rows
     ])
 
+
 async def show_people(update, ctx):
     keys = people_keys()
     text = "اضغط على شخص باش تنحيه:" if keys.inline_keyboard else "ما كاين حتى واحد."
     await update.message.reply_text(text, reply_markup=keys)
 
+
 async def delete_person(update, ctx):
     q = update.callback_query
-    if q.from_user.id != ADMIN_ID:
+    if q.from_user.id not in ADMIN_IDS:
         return await q.answer("ممنوع", show_alert=True)
     code = int(q.data.split(":")[2])
     if ctx.user_data.get("del") != code:
@@ -405,6 +451,7 @@ async def delete_person(update, ctx):
     ctx.user_data.pop("del", None)
     await q.answer("تحذف ✅")
     await q.edit_message_reply_markup(people_keys())
+
 
 async def gate(update, ctx):
     """يوقف أي واحد ماشي مصرح ليه."""
@@ -421,10 +468,12 @@ async def gate(update, ctx):
         )
     raise ApplicationHandlerStop
 
+
 def real_id(n):
     """كود الشخص -> ID تيليجرام."""
     row = db.execute("SELECT id FROM clients WHERE code=?", (n,)).fetchone()
     return row[0] if row else n
+
 
 async def dealer(update, ctx):
     """أوامر الأدمن: S+ID#مبلغ، S-، C+ | #ID | .."""
@@ -459,6 +508,7 @@ async def dealer(update, ctx):
             )
     await update.message.reply_text(reply)
 
+
 async def get_amount(update, ctx):
     d, text = ctx.user_data, update.message.text.strip()
     if not text.isdecimal() or not d["low"] <= int(text) <= d["high"]:
@@ -467,11 +517,13 @@ async def get_amount(update, ctx):
     d["amount"] = int(text)
     return await ask_payment(update, ctx)
 
+
 async def tell(bot, oid, text):
     user_id = db.execute(
         "SELECT user_id FROM orders WHERE id=?", (oid,)
     ).fetchone()[0]
     await bot.send_message(user_id, f"طلب #{oid}: {text}")
+
 
 async def check(bot, oid):
     """يسقسي المزود ويرجع الحالة الجديدة تاع الطلب."""
@@ -484,12 +536,13 @@ async def check(bot, oid):
         await tell(bot, oid, "تم الشحن ✅")
     elif status == "REFUNDED" and move(oid, "refunded", "sending"):
         await tell(bot, oid, "فشل الشحن ❌")
-        await bot.send_message(ADMIN_ID, f"طلب #{oid} فشل عند المزود.")
+        await notify_admins(bot, f"طلب #{oid} فشل عند المزود.")
     elif code == 404 and body.get("error", {}).get("code") == "NOT_FOUND":
         move(oid, "pending", "sending")
     return db.execute(
         "SELECT status FROM orders WHERE id=?", (oid,)
     ).fetchone()[0]
+
 
 async def send(bot, oid):
     ref, number, amount, plan = db.execute(
@@ -502,8 +555,8 @@ async def send(bot, oid):
     error = body.get("error", {}).get("code")
     if error in ("ERR_VALIDATION", "INSUFFICIENT_BALANCE"):
         move(oid, "pending", "sending")
-        await bot.send_message(
-            ADMIN_ID, f"طلب #{oid} ما تبعثش: {error}",
+        await notify_admins(
+            bot, f"طلب #{oid} ما تبعثش: {error}",
             reply_markup=buttons(oid, "pending")
         )
         return
@@ -514,46 +567,73 @@ async def send(bot, oid):
         if status != "sending":
             break
     if status in ("sending", "pending"):
-        await bot.send_message(
-            ADMIN_ID, f"طلب #{oid} مازال ما تأكدش ⚠️",
+        await notify_admins(
+            bot, f"طلب #{oid} مازال ما تأكدش ⚠️",
             reply_markup=buttons(oid, status)
         )
 
+
 async def admin(update, ctx):
     q = update.callback_query
-    if q.from_user.id != ADMIN_ID:
+    if q.from_user.id not in ADMIN_IDS:
         return await q.answer("ممنوع", show_alert=True)
-    await q.answer()
     _, action, oid = q.data.split(":")
     oid = int(oid)
     row = db.execute(
-        "SELECT operator FROM orders WHERE id=?", (oid,)
+        "SELECT operator, status FROM orders WHERE id=?", (oid,)
     ).fetchone()
     if not row:
-        return
-    if action == "no" and move(oid, "rejected", "pending"):
-        await q.edit_message_reply_markup(None)
-        await tell(ctx.bot, oid, "تلغى الطلب ❌")
+        return await q.answer("الطلب غير موجود", show_alert=True)
+    op, current = row
+    if action == "no":
+        if move(oid, "rejected", "pending"):
+            await q.answer("تم الإلغاء")
+            await q.edit_message_reply_markup(None)
+            await tell(ctx.bot, oid, "تلغى الطلب ❌")
+        else:
+            await q.answer(f"تم التعامل مع الطلب مسبقاً ({current})", show_alert=True)
+            try:
+                await q.edit_message_reply_markup(buttons(oid, current))
+            except Exception:
+                pass
     elif action == "pay":
-        new = "manual" if row[0] == "AT" else "sending"
+        new = "manual" if op == "AT" else "sending"
         if move(oid, new, "pending"):
+            await q.answer("جاري التنفيذ")
             await q.edit_message_reply_markup(buttons(oid, new))
             await tell(ctx.bot, oid, "الشحن قيد التنفيذ ⏳")
             if new == "sending":
                 ctx.application.create_task(send(ctx.bot, oid))
-    elif action == "done" and move(oid, "done", "manual"):
-        await q.edit_message_reply_markup(None)
-        await tell(ctx.bot, oid, "تم الشحن ✅")
+        else:
+            await q.answer(f"تم التعامل مع الطلب مسبقاً ({current})", show_alert=True)
+            try:
+                await q.edit_message_reply_markup(buttons(oid, current))
+            except Exception:
+                pass
+    elif action == "done":
+        if move(oid, "done", "manual"):
+            await q.answer("تم التأكيد")
+            await q.edit_message_reply_markup(None)
+            await tell(ctx.bot, oid, "تم الشحن ✅")
+        else:
+            await q.answer(f"تم التعامل مع الطلب مسبقاً ({current})", show_alert=True)
+            try:
+                await q.edit_message_reply_markup(buttons(oid, current))
+            except Exception:
+                pass
     elif action == "check":
+        await q.answer()
         status = await check(ctx.bot, oid)
         await ctx.bot.send_message(
-            ADMIN_ID, f"طلب #{oid}: {status}",
+            q.from_user.id, f"طلب #{oid}: {status}",
             reply_markup=buttons(oid, status)
         )
 
+
 async def balance(update, ctx):
     """للأدمن فقط: يعرض رصيدك عند المزود مع زر ثابت."""
-    if update.effective_user.id != ADMIN_ID:
+    uid = update.effective_user.id
+    if uid not in ADMIN_IDS:
         return
     text = "ما قدرتش نجيب الرصيد ⚠️"
     try:
@@ -567,12 +647,14 @@ async def balance(update, ctx):
             text = f"💰 الرصيد: {body['data']['balance']} دج"
     except (httpx.HTTPError, ValueError):
         pass
-    await update.message.reply_text(text, reply_markup=menu(ADMIN_ID))
+    await update.message.reply_text(text, reply_markup=menu(uid))
+
 
 async def cancel(update, ctx):
     ctx.user_data.clear()
     await update.message.reply_text("تلغى.")
     return ConversationHandler.END
+
 
 class Ping(BaseHTTPRequestHandler):
     """صفحة صغيرة باش Web Service يلقى port مفتوح."""
@@ -581,6 +663,7 @@ class Ping(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(b"OK")
     do_HEAD = do_GET
+
 
 def main():
     logging.basicConfig(
@@ -604,7 +687,7 @@ def main():
     app.add_handler(CallbackQueryHandler(confirm, pattern="^u:"))
     app.add_handler(CallbackQueryHandler(delete_person, pattern="^m:del:"))
 
-    admin_only = filters.User(ADMIN_ID)
+    admin_only = filters.User(user_id=ADMIN_IDS)
     app.add_handler(MessageHandler(
         admin_only & filters.Text(["👥 الأشخاص"]), show_people
     ))
@@ -624,12 +707,12 @@ def main():
 
     app.add_handler(CommandHandler("balance", balance))
     app.add_handler(MessageHandler(
-        filters.User(ADMIN_ID) & filters.Text(["💰 رصيد المزود"]),
+        admin_only & filters.Text(["💰 رصيد المزود"]),
         balance
     ))
     app.add_handler(CommandHandler("start", home))
     app.add_handler(CommandHandler(
-        "add", add, filters=filters.User(ADMIN_ID)
+        "add", add, filters=admin_only
     ))
     app.add_handler(MessageHandler(
         filters.Regex(
@@ -639,13 +722,13 @@ def main():
         on_menu
     ))
     app.add_handler(MessageHandler(
-        filters.User(ADMIN_ID) & filters.Regex(
+        admin_only & filters.Regex(
             r"^([Ss][+-]|[Cc]\+|[Vv]\+)\d{1,15}#\d{1,7}$|^#\d{1,15}$"
         ),
         dealer
     ))
     app.add_handler(MessageHandler(
-        filters.User(ADMIN_ID) & filters.Regex(
+        admin_only & filters.Regex(
             r"^(?i:add)\s*\d{4,15}#.+$|^(?i:del)\s*\d{1,6}$|^\.\.$"
         ),
         members
@@ -668,5 +751,7 @@ def main():
     app.add_handler(CallbackQueryHandler(admin, pattern="^a:"))
     app.run_polling()
 
+
 if __name__ == "__main__":
     main()
+ 
