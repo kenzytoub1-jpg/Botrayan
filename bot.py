@@ -1,11 +1,14 @@
 """
 بوت شحن: موبيليس / جيزي / أوريدو أوتوماتيك (OneClickDz API)، واتصالات الجزائر يدوي.
 pip install "python-telegram-bot>=21,<23" httpx python-dotenv
-متغيرات البيئة: BOT_TOKEN  ADMIN_IDS (أو ADMIN_ID / ADMIN_ID_2...)  ALLOWED_IDS  API_KEY (ابدأ بمفتاح sandbox)
+متغيرات البيئة:
+  BOT_TOKEN  ADMIN_IDS (أو ADMIN_ID / ADMIN_ID_2...)  ALLOWED_IDS  API_KEY
+  اختيارية للبقاء شغالاً على Render: KEEP_ALIVE_URL  PING_INTERVAL (بالثواني، الافتراضي 600)
 """
 import asyncio
 import logging
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
 import re
@@ -15,6 +18,7 @@ import uuid
 import httpx
 from dotenv import load_dotenv
 from telegram import InlineKeyboardButton as Btn, InlineKeyboardMarkup as Kb, ReplyKeyboardMarkup, Update
+from telegram.error import Conflict
 from telegram.ext import (
     Application, ApplicationHandlerStop, TypeHandler, CallbackQueryHandler,
     CommandHandler, ConversationHandler, MessageHandler, filters
@@ -519,10 +523,15 @@ async def get_amount(update, ctx):
 
 
 async def tell(bot, oid, text):
-    user_id = db.execute(
+    row = db.execute(
         "SELECT user_id FROM orders WHERE id=?", (oid,)
-    ).fetchone()[0]
-    await bot.send_message(user_id, f"طلب #{oid}: {text}")
+    ).fetchone()
+    if not row:
+        return
+    try:
+        await bot.send_message(row[0], f"طلب #{oid}: {text}")
+    except Exception as e:
+        logging.warning("ما قدرش نبعث للزبون %s: %s", row[0], e)
 
 
 async def check(bot, oid):
@@ -561,6 +570,7 @@ async def send(bot, oid):
         )
         return
     # نجاح أو رد مجهول: نسقسيو برك، ما نعاودوش نبعثو.
+    status = "sending"
     for _ in range(12):
         await asyncio.sleep(5)
         status = await check(bot, oid)
@@ -656,13 +666,62 @@ async def cancel(update, ctx):
     return ConversationHandler.END
 
 
+async def on_error(update, ctx):
+    if isinstance(ctx.error, Conflict):
+        logging.warning("تعارض مؤقت: كاين نسختين شغالين فنفس الوقت (إعادة نشر؟).")
+    else:
+        logging.error("خطأ غير متوقع: %s", ctx.error)
+
+
 class Ping(BaseHTTPRequestHandler):
-    """صفحة صغيرة باش Web Service يلقى port مفتوح."""
+    """صفحة صحّة باش Web Service يلقى port مفتوح ويستقبل Ping."""
     def do_GET(self):
         self.send_response(200)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", "2")
         self.end_headers()
         self.wfile.write(b"OK")
-    do_HEAD = do_GET
+
+    def do_HEAD(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", "2")
+        self.end_headers()
+
+    def log_message(self, format, *args):
+        # يخفّف السبام في Logs تاع Render
+        pass
+
+
+def start_keep_alive():
+    """يدير Ping للرابط الخارجي تاع Render باش ما يرقدش البوت."""
+    url = (
+        os.getenv("KEEP_ALIVE_URL")
+        or os.getenv("RENDER_EXTERNAL_URL")
+        or ""
+    ).strip().rstrip("/")
+    if not url:
+        logging.info("ما كاينش KEEP_ALIVE_URL أو RENDER_EXTERNAL_URL، الـ Ping الذاتي متوقف.")
+        return
+    try:
+        interval = max(60, int(os.getenv("PING_INTERVAL", "600")))
+    except ValueError:
+        interval = 600
+    ping_url = url if url.endswith("/health") else f"{url}/health"
+
+    def loop():
+        time.sleep(20)
+        with httpx.Client(timeout=15) as c:
+            while True:
+                try:
+                    r = c.get(ping_url)
+                    logging.info("Keep-alive ping %s -> %s", ping_url, r.status_code)
+                except Exception as e:
+                    logging.warning("فشل الـ keep-alive ping: %s", e)
+                time.sleep(interval)
+
+    threading.Thread(target=loop, daemon=True).start()
+    logging.info("Keep-alive مفعّل كل %s ثانية على %s", interval, ping_url)
 
 
 def main():
@@ -678,9 +737,11 @@ def main():
         threading.Thread(
             target=server.serve_forever, daemon=True
         ).start()
+    start_keep_alive()
 
     logging.info("البوت راه يبدا...")
     app = Application.builder().token(TOKEN).build()
+    app.add_error_handler(on_error)
     text_filter = filters.TEXT & ~filters.COMMAND
 
     app.add_handler(TypeHandler(Update, gate), group=-1)
@@ -749,9 +810,8 @@ def main():
         fallbacks=[fast, charge, CommandHandler("cancel", cancel)]
     ))
     app.add_handler(CallbackQueryHandler(admin, pattern="^a:"))
-    app.run_polling()
+    app.run_polling(bootstrap_retries=-1, allowed_updates=Update.ALL_TYPES)
 
 
 if __name__ == "__main__":
     main()
- 
